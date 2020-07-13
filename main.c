@@ -190,7 +190,7 @@ int main (int argc, char** argv)
 	if (retcode) goto init_failed;
 	gwsetnormroutine (&gwdata, 0, 1, 0);	// Error checking on
 
-	printf ("Certifying proof for %s.  Proof power = %d, TopK = %d, hash length = %d\n", number, power, (int) topK, hashlen);
+	printf ("Verifying proof for %s.  Proof power = %d, TopK = %d, hash length = %d\n", number, power, (int) topK, hashlen);
 
 	{
 		char	buf[256];
@@ -298,8 +298,8 @@ int main (int argc, char** argv)
 
 // Print out our PRP determination
 
-	if (isPRP) printf ("Certifying a positive PRP test\n");
-	else printf ("Certifying a negative PRP test\n");
+	if (isPRP) printf ("Verifying a positive PRP test\n");
+	else printf ("Verifying a negative PRP test\n");
 
 // Allocate more memory
 
@@ -338,26 +338,6 @@ int main (int argc, char** argv)
 		}
 	}
 
-// Select a random exponent, raise A,B to the random power
-
-	{
-		struct {
-			time_t	timeval;
-			clock_t clockval;
-			char	random_stack_data[32];
-		} seed;
-		hash256_t hashSeed;
-		time (&seed.timeval);
-		seed.clockval = clock ();
-		sha3 (&seed, sizeof (seed), &hashSeed, sizeof (hash256_t));
-		sha3_hash_and_gwnum (&gwdata, &hashSeed, B, &hashSeed);
-		r = truncate_hash (hashSeed, 48);
-	}
-	r = nextprime48(r);
-	printf ("Random exponent = %" PRIu64 "\n", r);
-	exponentiate (&gwdata, A, r);
-	exponentiate (&gwdata, B, r);
-
 // Check if an error occurred before publishing our A[n]^random and hashB
 // In production code, switch to bigger FFT size if round off error was too high
 
@@ -368,12 +348,8 @@ int main (int argc, char** argv)
 
 // Hash final B value
 
-	sha3_hash_and_gwnum (&gwdata, NULL, B, &hashB);
+	sha3_gwnum (&gwdata, B, &hashB);
 	printf ("Hash B = %s\n", hash_to_string (hashB));
-
-// Server work complete
-
-	printf ("Server certification cost %d squarings\n", (int) ceil (gwdata.fft_count / 2.0));
 
 // Do the step a random user would be tasked with
 
@@ -381,7 +357,7 @@ int main (int argc, char** argv)
 	for (i = 0; i < (topK >> power); i++) {
 		gwsquare (&gwdata, A);
 	}
-	sha3_hash_and_gwnum (&gwdata, NULL, A, &hashA);
+	sha3_gwnum (&gwdata, A, &hashA);
 	printf ("Hash A = %s\n", hash_to_string (hashA));
 
 // Check if an error occurred during the simulated user task
@@ -391,12 +367,12 @@ int main (int argc, char** argv)
 
 // Compare hashes
 
-	if (memcmp (hashA, hashB, sizeof (hash256_t)) == 0) printf ("PROOF CERTIFICATION SUCCESS!\n");
-	else printf("FAILED PROOF CERTIFICATION\n");
+	if (memcmp (hashA, hashB, sizeof (hash256_t)) == 0) printf ("PROOF VERIFICATION SUCCESS!\n");
+	else printf("FAILED PROOF VERIFICATION\n");
 
 // End program
 
-	printf ("User certification cost %d squarings\n", (int) (topK >> power));
+	printf ("Verification cost %d squarings\n", (int) (topK >> power));
 	return (0);
 
 noarg:	printf ("Proof file name not given\n");
