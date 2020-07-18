@@ -181,7 +181,7 @@ int main (int argc, char** argv)
 	}
 
 	topK = round_up_to_multiple_of (n, 1 << power);
-	
+
 // Init the gwnum library
 
 	gwinit (&gwdata);
