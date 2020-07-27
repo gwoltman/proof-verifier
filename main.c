@@ -133,6 +133,10 @@ int main (int argc, char** argv)
 
 	if (argc <= 1) goto noarg;
 	fd = fopen (argv[1], "rb");
+	if (fd == NULL) {
+		printf ("Error opening proof file %s\n", argv[1]);
+		goto end;
+	}
 
 	fscanf (fd, "PRP PROOF\n");
 	if (fscanf (fd, "VERSION=%d\n", &version) != 1 || version != 1) {
@@ -173,8 +177,8 @@ int main (int argc, char** argv)
 	mpz_init_set_ui (mpz_known_factors, 1);
 	for (char *p = strchr (number, '/'); p != NULL; p = strchr (p+1, '/')) {
 		mpz_t	mpz_factor;
-//		char	factor[2048];
-//		sscanf (p, "/%2047s[0-9]", %factor);
+		char	factor[2048];
+		sscanf (p, "/%2047[0-9]", &factor);
 		mpz_init_set_str (mpz_factor, p+1, 10);
 		mpz_mul (mpz_known_factors, mpz_known_factors, mpz_factor);
 		mpz_clear (mpz_factor);
@@ -327,7 +331,7 @@ int main (int argc, char** argv)
 		if (i != power - 1) {	// Proof generator only used power-1 hashes
 			hash (&gwdata, prevh, M, &thish);
 			h = truncate_hash (thish, hashlen);
-			printf ("h%d = %" PRIX64 "\n", i, h);
+			printf ("h%d = %016" PRIX64 "\n", i, h);
 			exponentiate (&gwdata, A, h);
 			gwsafemul (&gwdata, M, A);
 			exponentiate (&gwdata, M, h);
