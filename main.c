@@ -32,20 +32,22 @@ void readResidue (
 	uint32_t *array;		/* Array to contain the binary value */
 	uint32_t arraylen;		/* Size of the array */
 
-// BUGs - what do we do about errors writing proof residues?  Try again? Abort proof, delete file? Set flag saying no more PRP Proof work allowed?
-// Is their a way to check available disk space before the PRP test begins?  Should we pre-allocate the disk space?
-// hash or checksum residues?  
-
 	// Allocate an array for binary value
 	residue_size = divide_rounding_up ((int) ceil(gwdata->bit_length), 8);
 	arraylen = divide_rounding_up (residue_size, 4);
 	array = (uint32_t *) malloc (arraylen * sizeof(uint32_t));
-	if (array == NULL) goto err2;
+	if (array == NULL) {
+		printf ("Malloc error\n");
+		return;
+	}
+	array[arraylen-1] = 0;
 
 	// Read the residue
-	if (fseek (fd, (int64_t) residue_number * (int64_t) residue_size + header_size, SEEK_SET) < 0) goto err1;
-	array[arraylen-1] = 0;
-	if (fread (array, 1, residue_size, fd) != residue_size) goto err1;
+	if (fseek (fd, (int64_t) residue_number * (int64_t) residue_size + header_size, SEEK_SET) < 0 ||
+	    fread (array, 1, residue_size, fd) != residue_size) {
+		printf ("Error reading residue from proof file\n");
+		free (array);
+	}
 
 	// Convert from an array of bytes (LSB to MSB) to an array of uint32_t
 	for (i = 0; i < (int) arraylen; i++) {
@@ -62,15 +64,10 @@ void readResidue (
 		mpz_init (*mpz_res);
 		mpz_import (*mpz_res, arraylen, -1, sizeof (array[0]), 0, 0, array);
 	}
-	
+
 	// Convert binary to gwnum
 	binarytogw (gwdata, array, arraylen, x);
 	free (array);
-	return;
-
-	// BUG print error messages
-err1:	free (array);
-err2:	return;
 }
 
 // Generate next prime > 32 bits, < 49 bits
@@ -126,7 +123,7 @@ int main (int argc, char** argv)
 	gwnum	A, B, M;
 	hash256_t hashA, hashB;
 	mpz_t	mpz_known_factors, mpz_B;
-	char	number[2048];
+	char	number[2048], newline[2];
 	double k; unsigned long b; unsigned long n; signed long c;	// k*b^n+c inputs to gwsetup
 
 // Open the PRP proof file and parse the header
@@ -152,7 +149,7 @@ int main (int argc, char** argv)
 		goto end;
 	}
 	if (fscanf (fd, "BASE=%d\n", &prp_base) != 1) prp_base = 3;		// BASE is an optional prime95-only construct
-	if (fscanf (fd, "NUMBER=%2047s\n", number) != 1) {
+	if (fscanf (fd, "NUMBER=%2047[^\n]%1[\n]", number, newline) != 2) {
 		printf ("Error getting number from proof header\n");
 		goto end;
 	}
