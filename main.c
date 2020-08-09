@@ -19,12 +19,10 @@ static const char JUNK[]="Copyright 2020 Mersenne Research, Inc. All rights rese
 #include "exponentiate.c"
 #include "proof_hash.c"
 
-// Read a residue from the proof file
+// Read next residue from the proof file
 void readResidue (
 	gwhandle *gwdata,
 	FILE	*fd,
-	int	header_size,		/* Size of the proof file header */
-	int	residue_number,		/* From 0 to N.  Residue 0 is the final residue, the rest are middle residues. */
 	gwnum	x,			/* Returned residue as a gwnum */
 	mpz_t	*mpz_res)		/* Returned residue as a GMP mpz_t */
 {
@@ -43,8 +41,7 @@ void readResidue (
 	array[arraylen-1] = 0;
 
 	// Read the residue
-	if (fseek (fd, (int64_t) residue_number * (int64_t) residue_size + header_size, SEEK_SET) < 0 ||
-	    fread (array, 1, residue_size, fd) != residue_size) {
+	if (fread (array, 1, residue_size, fd) != residue_size) {
 		printf ("Error reading residue from proof file\n");
 		free (array);
 	}
@@ -116,11 +113,11 @@ uint64_t nextprime48 (uint64_t r) {
 int main (int argc, char** argv)
 {
 	FILE	*fd;
-	int	header_size, version, i, power, prp_base, hashlen, excess_squarings, isPRP, retcode;
-	uint64_t topK, h, r;
+	int	version, i, power, power_mult, prp_base, hashlen, excess_squarings, isPRP, retcode, topK, pm;
+	uint64_t h, r;
 	hash256_t rooth, *prevh, thish;
 	gwhandle gwdata;
-	gwnum	A, B, M;
+	gwnum	A, B, M, next_starting_A, saved_output_A, saved_output_B;
 	hash256_t hashA, hashB;
 	mpz_t	mpz_known_factors, mpz_B;
 	char	number[2048], newline[2];
@@ -148,12 +145,12 @@ int main (int argc, char** argv)
 		printf ("Error getting power from proof header\n");
 		goto end;
 	}
+	if (fscanf (fd, "x%d\n", &power_mult) != 1) power_mult = 1;		// Power multiplier is an optional prime95-only feature
 	if (fscanf (fd, "BASE=%d\n", &prp_base) != 1) prp_base = 3;		// BASE is an optional prime95-only construct
 	if (fscanf (fd, "NUMBER=%2047[^\n]%1[\n]", number, newline) != 2) {
 		printf ("Error getting number from proof header\n");
 		goto end;
 	}
-	header_size = ftell (fd);
 
 // Parse the number.  Handle various number formats:
 //	Mn
@@ -181,7 +178,7 @@ int main (int argc, char** argv)
 		mpz_clear (mpz_factor);
 	}
 
-	topK = round_up_to_multiple_of (n, 1 << power);
+	topK = round_up_to_multiple_of (n, power_mult << power);
 
 // Init the gwnum library
 
@@ -199,8 +196,38 @@ int main (int argc, char** argv)
 		printf("Using %s\n", buf);
 	}
 
+	// Calculate the excess squarings performed during the original PRP test
+	excess_squarings = topK - n;
+	printf ("Prover did %d excess squarings\n", excess_squarings);
+
+// Start with A = 3^k
+
 	A = gwalloc (&gwdata);
 	if (A == NULL) goto oom;
+	dbltogw (&gwdata, (double) prp_base, A);
+	exponentiate (&gwdata, A, (uint64_t) k);
+
+// Allocate more memory
+
+	B = gwalloc (&gwdata);
+	if (B == NULL) goto oom;
+	M = gwalloc (&gwdata);
+	if (M == NULL) goto oom;
+	if (power_mult > 1) {
+		next_starting_A = gwalloc (&gwdata);
+		if (next_starting_A == NULL) goto oom;
+		saved_output_A = gwalloc (&gwdata);
+		if (saved_output_A == NULL) goto oom;
+		saved_output_B = gwalloc (&gwdata);
+		if (saved_output_B == NULL) goto oom;
+	}
+
+// Loop over the number of proofs in proof file
+
+	for (pm = 1; pm <= power_mult; pm++) {
+
+		// Read the final proof residue as both a gwnum and an mpz_t
+		readResidue (&gwdata, fd, B, &mpz_B);
 
 // See if this is the residue one would get for a positive PRP test
 // The comments below show how we derive the PRP residue we are looking for.
@@ -228,116 +255,122 @@ int main (int argc, char** argv)
 // Instead calc (3^k) ^ (2^n)				PRP residue: 3^(kf-c)
 // Instead calc (3^k) ^ (2^(n + x))			PRP residue: (3^(kf-c)) ^ (2^x)	where x is round_up_to_multiple_of(n,2^proof_power)-n
 
-	// Calculate the excess squarings performed during the original PRP test
-	excess_squarings = topK - n;
-	printf ("Prover did %d excess squarings\n", excess_squarings);
+		// The final residue of the last proof is also the final PRP residue for us to check for a PRP
+		if (pm == power_mult) {
 
-	// Read the final PRP residue as both a gwnum and an mpz_t
-	B = gwalloc (&gwdata);
-	if (B == NULL) goto oom;
-	readResidue (&gwdata, fd, header_size, 0, B, &mpz_B);
+			// We want this to be as fast as possible for Mersenne case.  Create a separate code path even though it is not necessary.
+			// We do the first ten squarings using GMP, then switch to gwnum for the remaining squarings
+			if (k == 1.0 && b == 2 && n > 4000 && c == -1 && mpz_eq_ui (mpz_known_factors, 1)) {
+				mpz_t	mpz_tmp;
+				mpz_init_set_ui (mpz_tmp, prp_base); mpz_mul (mpz_tmp, mpz_tmp, mpz_tmp);
+				for (i = 0; i < 10 && i < excess_squarings; i++) mpz_mul (mpz_tmp, mpz_tmp, mpz_tmp);
 
-	// We want this to be as fast as possible for Mersenne case.  Create a separate code path even though it is not necessary.
-	// We do the first ten squarings using GMP, then switch to gwnum for the remaining squarings
-	if (k == 1.0 && b == 2 && n > 4000 && c == -1 && mpz_eq_ui (mpz_known_factors, 1)) {
-		mpz_t	mpz_tmp;
-		mpz_init_set_ui (mpz_tmp, prp_base); mpz_mul (mpz_tmp, mpz_tmp, mpz_tmp);
-		for (i = 0; i < 10 && i < excess_squarings; i++) mpz_mul (mpz_tmp, mpz_tmp, mpz_tmp);
+				// Convert the mpz to a gwnum for the remaining squarings
+				giant g = popg (&gwdata.gdata, (n >> 5) + 5);
+				if (g == NULL) goto oom;
+				mpztog (mpz_tmp, g);
+				gianttogw (&gwdata, g, M);
 
-		// Convert the mpz to a gwnum for the remaining squarings
-		giant g = popg (&gwdata.gdata, (n >> 5) + 5);
-		if (g == NULL) goto oom;
-		mpztog (mpz_tmp, g);
-		gianttogw (&gwdata, g, A);
+				// Do remaining squarings
+				for ( ; i < excess_squarings; i++) gwsquare (&gwdata, M);
 
-		// Do remaining squarings
-		for ( ; i < excess_squarings; i++) gwsquare (&gwdata, A);
+				// Convert the result back to GMP mpz_t
+				retcode = gwtogiant (&gwdata, M, g);
+				if (retcode < 0) goto oom;		/* Should not happen */
+				gtompz (g, mpz_tmp);
 
-		// Convert the result back to GMP mpz_t
-		retcode = gwtogiant (&gwdata, A, g);
-		if (retcode < 0) goto oom;		/* Should not happen */
-		gtompz (g, mpz_tmp);
+				// Compare the is-a-PRP residue to the result of the PRP test
+				isPRP = mpz_eq (mpz_tmp, mpz_B);
 
-		// Compare the is-a-PRP residue to the result of the PRP test
-		isPRP = mpz_eq (mpz_tmp, mpz_B);
+				// Cleanup
+				pushg (&gwdata.gdata, 1);
+				mpz_clear (mpz_tmp);
+			}
 
-		// Cleanup
-		pushg (&gwdata.gdata, 1);
-		mpz_clear (mpz_tmp);
-	}
+			// Do the general case here
+			else {
+				mpz_t	mpz_modulus, mpz_prp_residue;
 
-	// Do the general case here
-	else {
-		mpz_t	mpz_modulus, mpz_prp_residue;
+				// modulus = kbnc / known_factors
+				mpz_init_set_d (mpz_modulus, k);
+				mpz_mul_2exp (mpz_modulus, mpz_modulus, n);
+				mpz_add_si (mpz_modulus, mpz_modulus, c);
+				mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
 
-		// modulus = kbnc / known_factors
-		mpz_init_set_d (mpz_modulus, k);
-		mpz_mul_2exp (mpz_modulus, mpz_modulus, n);
-		mpz_add_si (mpz_modulus, mpz_modulus, c);
-		mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
+				// Calc the residue a PRP would generate
+				mpz_init_set_ui (mpz_prp_residue, prp_base);
+				mpz_sub_si (mpz_known_factors, mpz_known_factors, c);
+				mpz_powm (mpz_prp_residue, mpz_prp_residue, mpz_known_factors, mpz_modulus);
 
-		// Calc the residue a PRP would generate
-		mpz_init_set_ui (mpz_prp_residue, prp_base);
-		mpz_sub_si (mpz_known_factors, mpz_known_factors, c);
-		mpz_powm (mpz_prp_residue, mpz_prp_residue, mpz_known_factors, mpz_modulus);
+				// Now do the squarings
+				for (i = 0; i < excess_squarings; i++) {
+					mpz_mul (mpz_prp_residue, mpz_prp_residue, mpz_prp_residue);
+					mpz_mod (mpz_prp_residue, mpz_prp_residue, mpz_modulus);
+				}
 
-		// Now do the squarings
-		for (i = 0; i < excess_squarings; i++) {
-			mpz_mul (mpz_prp_residue, mpz_prp_residue, mpz_prp_residue);
-			mpz_mod (mpz_prp_residue, mpz_prp_residue, mpz_modulus);
-		}
+				// Compare the is-a-PRP residue to the result of the PRP test
+				mpz_mod (mpz_B, mpz_B, mpz_modulus);
+				isPRP = mpz_eq (mpz_prp_residue, mpz_B);
 
-		// Compare the is-a-PRP residue to the result of the PRP test
-		mpz_mod (mpz_B, mpz_B, mpz_modulus);
-		isPRP = mpz_eq (mpz_prp_residue, mpz_B);
-
-		// Cleanup
-		mpz_clear (mpz_prp_residue);
-		mpz_clear (mpz_modulus);
-	}
-	mpz_clear (mpz_B);
+				// Cleanup
+				mpz_clear (mpz_prp_residue);
+				mpz_clear (mpz_modulus);
+			}
 
 // Print out our PRP determination
 
-	if (isPRP) printf ("Verifying a positive PRP test\n");
-	else printf ("Verifying a negative PRP test\n");
+			if (isPRP) printf ("Verifying a positive PRP test\n");
+			else printf ("Verifying a negative PRP test\n");
+		}
+		mpz_clear (mpz_B);
 
-// Allocate more memory
+// If there are multiple proofs in the proof file, each final proof residue is the starting A value for next proof
 
-	M = gwalloc (&gwdata);
-	if (M == NULL) goto oom;
+		if (pm < power_mult) gwcopy (&gwdata, B, next_starting_A);
 
-// Start with A = 3^k, B = final residue, roothash = hash(B)
+// Start with B = final residue, roothash = hash(B)
 
-	dbltogw (&gwdata, (double) prp_base, A);
-	exponentiate (&gwdata, A, (uint64_t) k);
-	roothash (&gwdata, B, &rooth);
-	printf ("Root hash = %s\n", hash_to_string (rooth));
+		roothash (&gwdata, B, &rooth);
+		printf ("Root hash = %s\n", hash_to_string (rooth));
 
 // Iteratively computes:
 //	h0 = hash(rootH, M0)
 //	A1 = A0^h0 * M0, B1 = M0^h0 * B0
 //	h1 = hash(h0, M1)
 //	A2 = A1^h1 * M1, B2 = M1^h1 * B1
-// Note that since we process one middle residue at a time, we could design a scheme where the client
-// sends one residue at a time to the server.  Might make sense in cases where client has trouble uploading
-// one big proof file because of a spotty internet connection.
 
-	for (i = 0, prevh = &rooth; i < power; i++, prevh = &thish) {
-		readResidue (&gwdata, fd, header_size, i + 1, M, NULL);
-		if (i != power - 1) {	// Proof generator only used power-1 hashes
-			hash (&gwdata, prevh, M, &thish);
-			h = truncate_hash (thish, hashlen);
-			printf ("h%d = %016" PRIX64 "\n", i, h);
-			exponentiate (&gwdata, A, h);
-			gwsafemul (&gwdata, M, A);
-			exponentiate (&gwdata, M, h);
-			gwmul (&gwdata, M, B);
-		} else {		// Apply last middle value without a hash
-			gwmul (&gwdata, M, A);
-			gwfftmul (&gwdata, M, B);
+		for (i = 0, prevh = &rooth; i < power; i++, prevh = &thish) {
+			readResidue (&gwdata, fd, M, NULL);
+			if (i != power - 1) {	// Proof generator only used power-1 hashes
+				hash (&gwdata, prevh, M, &thish);
+				h = truncate_hash (thish, hashlen);
+				printf ("h%d = %016" PRIX64 "\n", i, h);
+				exponentiate (&gwdata, A, h);
+				gwsafemul (&gwdata, M, A);
+				exponentiate (&gwdata, M, h);
+				gwmul (&gwdata, M, B);
+			} else {		// Apply last middle value without a hash
+				gwmul (&gwdata, M, A);
+				gwfftmul (&gwdata, M, B);
+			}
+		}
+
+// If there are multiple proofs in the proof file, multiply all the output A and B values together
+// Also set the starting A value for the next proof.
+
+		if (power_mult != 1) {
+			if (pm > 1) {
+				gwmul (&gwdata, saved_output_A, A);
+				gwmul (&gwdata, saved_output_B, B);
+			}
+			if (pm < power_mult) {
+				gwswap (saved_output_A, A);
+				gwswap (saved_output_B, B);
+				gwswap (A, next_starting_A);
+			}
 		}
 	}
+	fclose (fd);
 
 // Check if an error occurred before publishing our A[n]^random and hashB
 // In production code, switch to bigger FFT size if round off error was too high
@@ -354,8 +387,7 @@ int main (int argc, char** argv)
 
 // Do the step a random user would be tasked with
 
-//BUG - server would write A to a file here and write the comparison value, hashB, to the database
-	for (i = 0; i < (topK >> power); i++) {
+	for (i = 0; i < topK / (power_mult << power); i++) {
 		gwsquare (&gwdata, A);
 	}
 	sha3_gwnum (&gwdata, A, &hashA);
@@ -373,7 +405,7 @@ int main (int argc, char** argv)
 
 // End program
 
-	printf ("Verification cost %d squarings\n", (int) (topK >> power));
+	printf ("Verification cost %d squarings\n", (int) (topK / (power_mult << power)));
 	return (0);
 
 noarg:	printf ("Proof file name not given\n");
