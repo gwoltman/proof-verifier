@@ -260,6 +260,7 @@ int main (int argc, char** argv)
 		if (pm == power_mult) {
 			mpz_t	mpz_modulus, mpz_inverse, mpz_tmp, mpz_roots;
 			gwnum	hardened_M;
+			int	gmp_squarings;
 
 			// Modulus = 2^n-1 / known_factors
 			mpz_init_set_d (mpz_modulus, k);
@@ -267,7 +268,7 @@ int main (int argc, char** argv)
 			mpz_add_si (mpz_modulus, mpz_modulus, c);
 			mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
 
-			// Calculate the inverse of 3^(kf-c).  This is the result of a successful PRP test.
+			// Calculate the result of a successful PRP test: 3^(kf-c)
 			mpz_init (mpz_tmp);
 			mpz_sub_si (mpz_tmp, mpz_known_factors, c);
 			if (mpz_eq_ui (mpz_tmp, 2) && prp_base < 65536) {	// mpz_powm is slow, bypass it for the most common Mersenne case
@@ -276,8 +277,16 @@ int main (int argc, char** argv)
 				mpz_init_set_ui (mpz_inverse, prp_base);
 				mpz_powm (mpz_inverse, mpz_inverse, mpz_tmp, mpz_modulus);
 			}
-			mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
 			mpz_clear (mpz_tmp);
+
+			// Our goal is to apply the inverse of 3^(kf-c) ^ (2^excess_squarings) to B.  The result will be one for a PRP.
+			// If we invert first and then do the squarings, we run into an issue where the FFT bit pattern is not random and
+			// gwsquare_carefully would be required.  Thus, and for better performance, we do some of the excess_squarings
+			// in GMP before calculating the inverse.
+			for (gmp_squarings = 0; gmp_squarings < excess_squarings && mpz_sizeinbase (mpz_inverse, 2) <= 256; gmp_squarings++) {
+				mpz_mul (mpz_inverse, mpz_inverse, mpz_inverse);
+			}
+			mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
 
 			// Convert the inverse to a gwnum for the excess squarings
 			giant g = popg (&gwdata.gdata, (n >> 5) + 5);
@@ -286,14 +295,20 @@ int main (int argc, char** argv)
 			gianttogw (&gwdata, g, M);
 			mpz_clear (mpz_inverse);
 
-			// Do the excess squarings
-			for (i = 0; i < excess_squarings; i++) {
-				if (i == 0) gwsquare_carefully (&gwdata, M);
-				else gwsquare (&gwdata, M);
+			// Do the remaining excess squarings
+			gwstartnextfft (&gwdata, 1);
+			for (i = gmp_squarings; i < excess_squarings; i++) {
+				gwsquare (&gwdata, M);
 			}
+			gwstartnextfft (&gwdata, 0);
 
 			// Mul B by the inverse^(2^excess_squarings).  This will be one if we have a PRP.
-			gwsafemul (&gwdata, B, M);
+			// If excess_squarings is small, M may be a non-random FFT bit pattern.  Multiply carefully in that case.
+			if (excess_squarings <= 4) {
+				gwmul_carefully (&gwdata, B, M);
+			} else {
+				gwsafemul (&gwdata, B, M);
+			}
 
 			// Pavel Atnashev and Ravi Fernando discovered a root-of-unity attack where a user can modify the proof
 			// of a PRP by multiplying B (and the middle residue) by a root of (k*b^n+c)-1.  We can thwart this bizarre
@@ -326,7 +341,7 @@ int main (int argc, char** argv)
 			if (retcode < 0) goto oom;				/* Should not happen */
 			mpz_init (mpz_tmp);
 			gtompz (g, mpz_tmp);
-			mpz_mod (mpz_tmp, mpz_tmp, mpz_modulus);
+			if (mpz_cmpabs (mpz_tmp, mpz_modulus) >= 0) mpz_mod (mpz_tmp, mpz_tmp, mpz_modulus);
 
 			// See if we have a PRP.  If we do, see if it was one hidden by a root-of-unity attack.
 			if (mpz_eq_ui (mpz_tmp, 1)) {
