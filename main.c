@@ -18,6 +18,7 @@ static const char JUNK[]="Copyright 2020 Mersenne Research, Inc. All rights rese
 #include "gwnum.h"
 #include "exponentiate.c"
 #include "proof_hash.c"
+#include "roots.c"
 
 // Read next residue from the proof file
 void readResidue (
@@ -119,7 +120,7 @@ int main (int argc, char** argv)
 	gwhandle gwdata;
 	gwnum	A, B, M, next_starting_A, saved_output_A, saved_output_B;
 	hash256_t hashA, hashB;
-	mpz_t	mpz_known_factors, mpz_B;
+	mpz_t	mpz_known_factors;
 	char	number[2048], newline[2];
 	double k; unsigned long b; unsigned long n; signed long c;	// k*b^n+c inputs to gwsetup
 
@@ -226,8 +227,8 @@ int main (int argc, char** argv)
 
 	for (pm = 1; pm <= power_mult; pm++) {
 
-		// Read the final proof residue as both a gwnum and an mpz_t
-		readResidue (&gwdata, fd, B, &mpz_B);
+		// Read the final proof residue
+		readResidue (&gwdata, fd, B, NULL);
 
 // See if this is the residue one would get for a positive PRP test
 // The comments below show how we derive the PRP residue we are looking for.
@@ -257,72 +258,98 @@ int main (int argc, char** argv)
 
 		// The final residue of the last proof is also the final PRP residue for us to check for a PRP
 		if (pm == power_mult) {
+			mpz_t	mpz_modulus, mpz_inverse, mpz_tmp, mpz_roots;
+			gwnum	hardened_M;
 
-			// We want this to be as fast as possible for Mersenne case.  Create a separate code path even though it is not necessary.
-			// We do the first ten squarings using GMP, then switch to gwnum for the remaining squarings
-			if (k == 1.0 && b == 2 && n > 4000 && c == -1 && mpz_eq_ui (mpz_known_factors, 1)) {
-				mpz_t	mpz_tmp;
-				mpz_init_set_ui (mpz_tmp, prp_base); mpz_mul (mpz_tmp, mpz_tmp, mpz_tmp);
-				for (i = 0; i < 10 && i < excess_squarings; i++) mpz_mul (mpz_tmp, mpz_tmp, mpz_tmp);
+			// Modulus = 2^n-1 / known_factors
+			mpz_init_set_d (mpz_modulus, k);
+			mpz_mul_2exp (mpz_modulus, mpz_modulus, n);
+			mpz_add_si (mpz_modulus, mpz_modulus, c);
+			mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
 
-				// Convert the mpz to a gwnum for the remaining squarings
-				giant g = popg (&gwdata.gdata, (n >> 5) + 5);
-				if (g == NULL) goto oom;
-				mpztog (mpz_tmp, g);
-				gianttogw (&gwdata, g, M);
+			// Calculate the inverse of 3^(kf-c).  This is the result of a successful PRP test.
+			mpz_init (mpz_tmp);
+			mpz_sub_si (mpz_tmp, mpz_known_factors, c);
+			if (mpz_eq_ui (mpz_tmp, 2) && prp_base < 65536) {	// mpz_powm is slow, bypass it for the most common Mersenne case
+				mpz_init_set_ui (mpz_inverse, prp_base * prp_base);
+			} else {
+				mpz_init_set_ui (mpz_inverse, prp_base);
+				mpz_powm (mpz_inverse, mpz_inverse, mpz_tmp, mpz_modulus);
+			}
+			mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
+			mpz_clear (mpz_tmp);
 
-				// Do remaining squarings
-				for ( ; i < excess_squarings; i++) gwsquare (&gwdata, M);
+			// Convert the inverse to a gwnum for the excess squarings
+			giant g = popg (&gwdata.gdata, (n >> 5) + 5);
+			if (g == NULL) goto oom;
+			mpztog (mpz_inverse, g);
+			gianttogw (&gwdata, g, M);
+			mpz_clear (mpz_inverse);
 
-				// Convert the result back to GMP mpz_t
-				retcode = gwtogiant (&gwdata, M, g);
-				if (retcode < 0) goto oom;		/* Should not happen */
-				gtompz (g, mpz_tmp);
+			// Do the excess squarings
+			for (i = 0; i < excess_squarings; i++) {
+				if (i == 0) gwsquare_carefully (&gwdata, M);
+				else gwsquare (&gwdata, M);
+			}
 
-				// Compare the is-a-PRP residue to the result of the PRP test
-				isPRP = mpz_eq (mpz_tmp, mpz_B);
+			// Mul B by the inverse^(2^excess_squarings).  This will be one if we have a PRP.
+			gwsafemul (&gwdata, B, M);
 
-				// Cleanup
-				pushg (&gwdata.gdata, 1);
-				mpz_clear (mpz_tmp);
+			// Pavel Atnashev and Ravi Fernando discovered a root-of-unity attack where a user can modify the proof
+			// of a PRP by multiplying B (and the middle residue) by a root of (k*b^n+c)-1.  We can thwart this bizarre
+			// madman by exponentiating with all the small roots (in essense converting his root-of-unity back to one).
+
+			mpz_init_set_ui (mpz_roots, 2);				// Start with a root of 2 since (k*b^n+c)-1 is even
+
+			// Special code path for finding roots of Mersenne numbers
+			if (k == 1.0 && b == 2 && c == -1) {
+				mersenne_roots (n - 1, mpz_roots);		// Now pick up the roots of 2^(n-1)-1
 			}
 
 			// Do the general case here
 			else {
-				mpz_t	mpz_modulus, mpz_prp_residue;
-
-				// modulus = kbnc / known_factors
-				mpz_init_set_d (mpz_modulus, k);
-				mpz_mul_2exp (mpz_modulus, mpz_modulus, n);
-				mpz_add_si (mpz_modulus, mpz_modulus, c);
-				mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
-
-				// Calc the residue a PRP would generate
-				mpz_init_set_ui (mpz_prp_residue, prp_base);
-				mpz_sub_si (mpz_known_factors, mpz_known_factors, c);
-				mpz_powm (mpz_prp_residue, mpz_prp_residue, mpz_known_factors, mpz_modulus);
-
-				// Now do the squarings
-				for (i = 0; i < excess_squarings; i++) {
-					mpz_mul (mpz_prp_residue, mpz_prp_residue, mpz_prp_residue);
-					mpz_mod (mpz_prp_residue, mpz_prp_residue, mpz_modulus);
-				}
-
-				// Compare the is-a-PRP residue to the result of the PRP test
-				mpz_mod (mpz_B, mpz_B, mpz_modulus);
-				isPRP = mpz_eq (mpz_prp_residue, mpz_B);
-
-				// Cleanup
-				mpz_clear (mpz_prp_residue);
-				mpz_clear (mpz_modulus);
+				// BUG/NOTE:  We have not coded hardening against the root-of-unity attack in the general case
 			}
+
+			// Raise PRP result to product-of-roots power
+			double	start_fft_count = gwdata.fft_count;
+			hardened_M = gwalloc (&gwdata);
+			if (hardened_M == NULL) goto oom;
+			gwcopy (&gwdata, M, hardened_M);
+			exponentiate_mpz (&gwdata, hardened_M, mpz_roots);
+			mpz_clear (mpz_roots);
+			printf ("Proof hardening product-of-roots %d bits\n", (int) mpz_sizeinbase (mpz_roots, 2));
+			printf ("Proof hardening cost %d squarings\n", (int) ceil ((gwdata.fft_count - start_fft_count) / 2.0));
+
+			// Convert the result back to GMP mpz_t.  If the result is one we have a PRP!
+			retcode = gwtogiant (&gwdata, hardened_M, g);
+			if (retcode < 0) goto oom;				/* Should not happen */
+			mpz_init (mpz_tmp);
+			gtompz (g, mpz_tmp);
+			mpz_mod (mpz_tmp, mpz_tmp, mpz_modulus);
+
+			// See if we have a PRP.  If we do, see if it was one hidden by a root-of-unity attack.
+			if (mpz_eq_ui (mpz_tmp, 1)) {
+				retcode = gwtogiant (&gwdata, M, g);
+				if (retcode < 0) goto oom;			/* Should not happen */
+				gtompz (g, mpz_tmp);
+				mpz_mod (mpz_tmp, mpz_tmp, mpz_modulus);
+				isPRP = (mpz_eq_ui (mpz_tmp, 1) ? 1 : 2);
+			} else
+				isPRP = 0;
+
+			// Cleanup
+			gwfree (&gwdata, hardened_M);
+			pushg (&gwdata.gdata, 1);
+			mpz_clear (mpz_modulus);
+			mpz_clear (mpz_tmp);
 
 // Print out our PRP determination
 
-			if (isPRP) printf ("Verifying a positive PRP test\n");
+			if (isPRP == 2) printf ("Verifying a root-of-unity obscured positive PRP test\n");
+			else if (isPRP) printf ("Verifying a positive PRP test\n");
 			else printf ("Verifying a negative PRP test\n");
 		}
-		mpz_clear (mpz_B);
 
 // If there are multiple proofs in the proof file, each final proof residue is the starting A value for next proof
 
