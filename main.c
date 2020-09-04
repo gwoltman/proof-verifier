@@ -114,15 +114,16 @@ uint64_t nextprime48 (uint64_t r) {
 int main (int argc, char** argv)
 {
 	FILE	*fd;
-	int	version, i, power, power_mult, prp_base, hashlen, excess_squarings, isPRP, retcode, topK, pm;
+	int	version, i, power, power_mult, prp_base, hashlen, excess_squarings, isPRP, retcode, topK, T, pm;
 	uint64_t h, r;
 	hash256_t rooth, *prevh, thish;
 	gwhandle gwdata;
 	gwnum	A, B, M, next_starting_A, saved_output_A, saved_output_B;
 	hash256_t hashA, hashB;
 	mpz_t	mpz_known_factors;
-	char	number[2048], newline[2];
+	char	number[2048], newline[2], buf[1024];
 	double k; unsigned long b; unsigned long n; signed long c;	// k*b^n+c inputs to gwsetup
+	int	square_y = TRUE;
 
 // Open the PRP proof file and parse the header
 
@@ -134,7 +135,7 @@ int main (int argc, char** argv)
 	}
 
 	fscanf (fd, "PRP PROOF\n");
-	if (fscanf (fd, "VERSION=%d\n", &version) != 1 || version != 1) {
+	if (fscanf (fd, "VERSION=%d\n", &version) != 1 || (version != 1 && version != 2)) {
 		printf ("Error getting version number from proof header\n");
 		goto end;
 	}
@@ -179,7 +180,10 @@ int main (int argc, char** argv)
 		mpz_clear (mpz_factor);
 	}
 
-	topK = round_up_to_multiple_of (n, power_mult << power);
+	if (version == 1)
+		topK = round_up_to_multiple_of (n, power_mult << power);
+	else
+		topK = n;
 
 // Init the gwnum library
 
@@ -189,24 +193,26 @@ int main (int argc, char** argv)
 	if (retcode) goto init_failed;
 	gwsetnormroutine (&gwdata, 0, 1, 0);	// Error checking on
 
-	printf ("Verifying proof for %s.  Proof power = %d, TopK = %d, hash length = %d\n", number, power, (int) topK, hashlen);
+	sprintf (buf, "Proof power = %d, ", power);
+	if (power_mult > 1) sprintf (buf+strlen(buf), " power multiplier = %d, ", power_mult);
+	if (version == 1) sprintf (buf+strlen(buf), " TopK = %d, ", (int) topK);
+	sprintf (buf+strlen(buf), " hash length = %d", hashlen);
+	printf ("Verifying proof for %s.  %s\n", number, buf);
 
-	{
-		char	buf[256];
-		gwfft_description(&gwdata, buf);
-		printf("Using %s\n", buf);
-	}
+	gwfft_description(&gwdata, buf);
+	printf("Using %s\n", buf);
 
 	// Calculate the excess squarings performed during the original PRP test
 	excess_squarings = topK - n;
-	printf ("Prover did %d excess squarings\n", excess_squarings);
+	if (excess_squarings) printf ("Prover did %d excess squarings\n", excess_squarings);
 
-// Start with A = 3^k
+// Start with A = 3^k (plus enough to make n a multiple of proof power multiplier)
 
 	A = gwalloc (&gwdata);
 	if (A == NULL) goto oom;
 	dbltogw (&gwdata, (double) prp_base, A);
 	exponentiate (&gwdata, A, (uint64_t) k);
+	for (i = 0; i < topK % power_mult; i++) gwsquare (&gwdata, A);
 
 // Allocate more memory
 
@@ -229,6 +235,9 @@ int main (int argc, char** argv)
 
 		// Read the final proof residue
 		readResidue (&gwdata, fd, B, NULL);
+
+// In version 1 of proofs, we chose topK to be round_up_to_multiple_of(n,2^proof_power).
+// In version 2 of proofs, we Pavel showed us how to handle odd n values, so no rounding or excess squarings are needed.
 
 // See if this is the residue one would get for a positive PRP test
 // The comments below show how we derive the PRP residue we are looking for.
@@ -380,8 +389,79 @@ int main (int argc, char** argv)
 //	A1 = A0^h0 * M0, B1 = M0^h0 * B0
 //	h1 = hash(h0, M1)
 //	A2 = A1^h1 * M1, B2 = M1^h1 * B1
+//
+// The original Pietrzak scheme handles odd n by squaring B values and setting next n to (n+1)/2.
+// Pavel Atnashev comments that one can also handle odd n by squaring A values and setting next n to (n-1)/2.
+// Note:  The original paper uses different variables.  Mihai's A is x and Mihai's B is y.  Here are two
+// examples showing odd n values in a power 3 proof.
 
-		for (i = 0, prevh = &rooth; i < power; i++, prevh = &thish) {
+// A power=3, distance8=25, squaring y proof							(this col. is log of value on left with hash omitted)
+// x_0 = 3													2^0
+// y_0 = x^(distance8)												2^25
+// h0 = hash(y_0)
+// distance8 is odd, so distance4 = (distance8 + 1) / 2, y_0 = y_0^2			distance4=13		2^26
+//
+// u1 = x_0^(distance4)												2^13
+// x_1 = x_0^h0 * u1 = x^h0 * x^distance4									2^0+2^13
+// y_1 = u1^h0 * y_0 = x^(distance4*h0) * x^(distance8)								2^13+2^26
+// h1 = hash(y_1)
+// distance4 is odd, so distance2 = (distance4 + 1) / 2, y_1 = y_1^2			distance2=7		2^14+2^27
+//
+// u2 = x_1^(distance2) = x^(distance2*h0) * x^(distance6)							2^7+2^20
+// x_2 = x_1^h1 * u2 = x^(h1*h0) * x^(distance4*h1) * x^(distance2*h0) * x^(distance6)				2^0+2^13+2^7+2^20
+// y_2 = u2^h1 * y_1 = x^(distance2*h1*h0) * x^(distance6*h1) * x^(distance4*h0) * x^(distance8)		2^7+2^20+2^14+2^27
+// if distance2 is odd, so distance = (distance2 + 1) / 2, y_2 = y_2^2			distance=4		2^8+2^21+2^15+2^28
+// else distance = distance2 / 2
+//
+// u3 = x_2^distance = x^(distance*h1*h0) * x^(distance5*h1) * x^(distance3*h0) * x^(distance7)			2^4+2^17+2^11+2^24
+// x_3 = x_2 * u3 = x^(h1*h0) * x^(distance4*h1) * x^(distance2*h0) * x^(distance6) *				2^0+2^13+2^7+2^20+
+//			x^(distance*h1*h0) * x^(distance5*h1) * x^(distance3*h0) * x^(distance7)			2^4+2^17+2^11+2^24
+// y_3 = u3 * y_2 = x^(distance*h1*h0) * x^(distance5*h1) * x^(distance3*h0) * x^(distance7) *			2^4+2^17+2^11+2^24+
+//			x^(distance2*h1*h0) * x^(distance6*h1) * x^(distance4*h0) * x^(distance8)			2^8+2^21+2^15+2^28
+//
+// Certifier shows x_3^distance == y_3!
+// 
+// u1,u2,u3,y_0 are in the proof file
+// verifier does the x and y calculations
+// PRPer does the u calculations via recursive descent using residues at iteration 4 7 11 13 17 20 24
+
+// A power=3, distance8=27, squaring x proof							(this col. is log of value on left with hash omitted)
+// x_0 = 3													2^0
+// y_0 = x^(distance8)												2^27
+// h0 = hash(y_0)
+// distance8 is odd, so distance4 = (distance8 - 1) / 2, x_0 = x_0^2,		distance4=13			2^1
+//
+// u1 = x_0^(distance4)												2^14
+// x_1 = x_0^h0 * u1 = x^h0 * x^distance4									2^1+2^14
+// y_1 = u1^h0 * y_0 = x^(distance4*h0) * x^(distance8)								2^14+2^27
+// h1 = hash(y_1)
+// distance4 is odd, so distance2 = (distance4 - 1) / 2, x_1 = x_1^2		distance2=6			2^2+2^15
+//
+// u2 = x_1^(distance2) = x^(distance2*h0)	* x^(distance6)							2^8+2^21
+// x_2 = x_1^h1 * u2 = x^(h1*h0) * x^(distance4*h1) * x^(distance2*h0) * x^(distance6)				2^2+2^15+2^8+2^21
+// y_2 = u2^h1 * y_1 = x^(distance2*h1*h0) * x^(distance6*h1) * x^(distance4*h0) * x^(distance8)		2^8+2^21+2^14+2^27
+// if distance2 is even, so distance = distance2 / 2				distance=3
+//
+// u3 = x_2^distance = x^(distance*h1*h0) * x^(distance5*h1) * x^(distance3*h0) * x^(distance7)			2^5+2^18+2^11+2^24
+// x_3 = x_2 * u3 = x^(h1*h0) * x^(distance4*h1) * x^(distance2*h0) * x^(distance6) *				2^2+2^15+2^8+2^21+
+//			x^(distance*h1*h0) * x^(distance5*h1) * x^(distance3*h0) * x^(distance7)			2^5+2^18+2^11+2^24
+// y_3 = u3 * y_2 = x^(distance*h1*h0) * x^(distance5*h1) * x^(distance3*h0) * x^(distance7) *			2^5+2^18+2^11+2^24+
+//			x^(distance2*h1*h0) * x^(distance6*h1) * x^(distance4*h0) * x^(distance8)			2^8+2^21+2^14+2^27
+//
+// x_3^distance == y_3   CHECK!
+//
+// PRPer does the u calculations via recursive descent using residues at iteration 5 8 11 14 18 21 24
+
+		for (i = 0, prevh = &rooth, T = topK / power_mult; i < power; i++, prevh = &thish) {
+			if ((T & 1) == 0)
+				T = T / 2;
+			else if (square_y) {
+				gwsquare (&gwdata, B);
+				T = (T + 1) / 2;
+			} else {
+				gwsquare (&gwdata, A);
+				T = (T - 1) / 2;
+			}
 			readResidue (&gwdata, fd, M, NULL);
 			if (i != power - 1) {	// Proof generator only used power-1 hashes
 				hash (&gwdata, prevh, M, &thish);
@@ -422,6 +502,9 @@ int main (int argc, char** argv)
 	if (gw_get_maxerr (&gwdata) > 0.4) goto somewhere;
 #endif
 
+	printf ("Total server processing cost would be %d squarings\n", (int) ceil (gwdata.fft_count / 2.0));
+	printf ("Certification cost is %d squarings\n", T);
+
 // Hash final B value
 
 	sha3_gwnum (&gwdata, B, &hashB);
@@ -429,7 +512,7 @@ int main (int argc, char** argv)
 
 // Do the step a random user would be tasked with
 
-	for (i = 0; i < topK / (power_mult << power); i++) {
+	for (i = 0; i < T; i++) {
 		gwsquare (&gwdata, A);
 	}
 	sha3_gwnum (&gwdata, A, &hashA);
@@ -447,7 +530,6 @@ int main (int argc, char** argv)
 
 // End program
 
-	printf ("Verification cost %d squarings\n", (int) (topK / (power_mult << power)));
 	return (0);
 
 noarg:	printf ("Proof file name not given\n");
