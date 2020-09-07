@@ -25,7 +25,8 @@ void readResidue (
 	gwhandle *gwdata,
 	FILE	*fd,
 	gwnum	x,			/* Returned residue as a gwnum */
-	mpz_t	*mpz_res)		/* Returned residue as a GMP mpz_t */
+	mpz_t	*mpz_res,		/* Returned residue as a GMP mpz_t */
+	char	*res64)			/* Returned 64-bit residue */
 {
 	int	i, residue_size;
 	uint32_t *array;		/* Array to contain the binary value */
@@ -63,9 +64,28 @@ void readResidue (
 		mpz_import (*mpz_res, arraylen, -1, sizeof (array[0]), 0, 0, array);
 	}
 
+	// Convert binary to 64-bit residue
+	if (res64 != NULL) {
+		sprintf (res64, "%02X%02X%02X%02X", array[1] >> 24, (array[1] >> 16) & 0xFF, (array[1] >> 8) & 0xFF, array[1] & 0xFF);
+		sprintf (res64+8, "%02X%02X%02X%02X", array[0] >> 24, (array[0] >> 16) & 0xFF, (array[0] >> 8) & 0xFF, array[0] & 0xFF);
+	}
+
 	// Convert binary to gwnum
 	binarytogw (gwdata, array, arraylen, x);
 	free (array);
+}
+
+// Convert a giant to a 64-bit residue
+void giantToRes64 (
+	giant	g,
+	char	*res64)
+{
+	uint64_t tmp;
+
+	tmp = (g->sign > 1) ? g->n[1] : 0;
+	tmp <<= 32;
+	tmp += (g->sign > 0) ? g->n[0] : 0;
+	sprintf (res64, "%016" PRIX64, tmp);
 }
 
 // Generate next prime > 32 bits, < 49 bits
@@ -121,7 +141,7 @@ int main (int argc, char** argv)
 	gwnum	A, B, M, next_starting_A, saved_output_A, saved_output_B;
 	hash256_t hashA, hashB;
 	mpz_t	mpz_known_factors;
-	char	number[2048], newline[2], buf[1024];
+	char	number[2048], newline[2], buf[1024], type4_res64[17], type5_res64[17];
 	double k; unsigned long b; unsigned long n; signed long c;	// k*b^n+c inputs to gwsetup
 	int	square_y = TRUE;
 
@@ -233,8 +253,9 @@ int main (int argc, char** argv)
 
 	for (pm = 1; pm <= power_mult; pm++) {
 
-		// Read the final proof residue
-		readResidue (&gwdata, fd, B, NULL);
+		// Read the final proof residue and if excess_squarings is zero and this is the last proof in the proof file,
+		// then the returned 64-bit residue is the type-4 residue.
+		readResidue (&gwdata, fd, B, NULL, type4_res64);
 
 // In version 1 of proofs, we chose topK to be round_up_to_multiple_of(n,2^proof_power).
 // In version 2 of proofs, we Pavel showed us how to handle odd n values, so no rounding or excess squarings are needed.
@@ -268,61 +289,117 @@ int main (int argc, char** argv)
 		// The final residue of the last proof is also the final PRP residue for us to check for a PRP
 		if (pm == power_mult) {
 			mpz_t	mpz_modulus, mpz_inverse, mpz_tmp, mpz_roots;
+			giant	g;
 			gwnum	hardened_M;
 			int	gmp_squarings;
 
-			// Modulus = 2^n-1 / known_factors
+			// Allocate a giant to use later
+			g = popg (&gwdata.gdata, (n >> 5) + 5);
+			if (g == NULL) goto oom;
+
+			// Modulus = 2^n-1.  Later we will divide by the known factors.  Type-5 residue recovery requires the undivided modulus.
 			mpz_init_set_d (mpz_modulus, k);
 			mpz_mul_2exp (mpz_modulus, mpz_modulus, n);
 			mpz_add_si (mpz_modulus, mpz_modulus, c);
-			mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
 
-			// Calculate the result of a successful PRP test: 3^(kf-c)
-			mpz_init (mpz_tmp);
-			mpz_sub_si (mpz_tmp, mpz_known_factors, c);
-			if (mpz_eq_ui (mpz_tmp, 2) && prp_base < 65536) {	// mpz_powm is slow, bypass it for the most common Mersenne case
-				mpz_init_set_ui (mpz_inverse, prp_base * prp_base);
-			} else {
-				mpz_init_set_ui (mpz_inverse, prp_base);
-				mpz_powm (mpz_inverse, mpz_inverse, mpz_tmp, mpz_modulus);
+			// Handle version 1 proof files which did excess squarings
+			if (excess_squarings) {
+
+				// Calculate the result of a successful PRP test: 3^(kf-c)
+				mpz_init (mpz_tmp);
+				mpz_sub_si (mpz_tmp, mpz_known_factors, c);
+				if (mpz_eq_ui (mpz_tmp, 2) && prp_base < 65536) {	// mpz_powm is slow, bypass it for the common Mersenne case
+					mpz_init_set_ui (mpz_inverse, prp_base * prp_base);
+				} else {
+					mpz_init_set_ui (mpz_inverse, prp_base);
+					mpz_powm (mpz_inverse, mpz_inverse, mpz_tmp, mpz_modulus);
+				}
+				mpz_clear (mpz_tmp);
+
+				// Our goal is to apply the inverse of 3^(kf-c) ^ (2^excess_squarings) to B.  The result will be one for a PRP.
+				// If we invert first and then do the squarings, we run into an issue where the FFT bit pattern is not random and
+				// gwsquare_carefully would be required.  Thus, and for better performance, we do some of the excess_squarings
+				// in GMP before calculating the inverse.
+				for (gmp_squarings = 0; gmp_squarings < excess_squarings && mpz_sizeinbase (mpz_inverse, 2) <= 256; gmp_squarings++) {
+					mpz_mul (mpz_inverse, mpz_inverse, mpz_inverse);
+				}
+				mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
+
+				// Convert the inverse to a gwnum for the excess squarings
+				mpztog (mpz_inverse, g);
+				gianttogw (&gwdata, g, M);
+				mpz_clear (mpz_inverse);
+
+				// Do the remaining excess squarings
+				gwstartnextfft (&gwdata, 1);
+				for (i = gmp_squarings; i < excess_squarings; i++) {
+					gwsquare (&gwdata, M);
+				}
+				gwstartnextfft (&gwdata, 0);
+
+				// Mul B by the inverse^(2^excess_squarings).  This will be one if we have a PRP.
+				// If excess_squarings is small, M may be a non-random FFT bit pattern.  Multiply carefully in that case.
+				if (excess_squarings <= 4) {
+					gwmul_carefully (&gwdata, B, M);
+				} else {
+					gwsafemul (&gwdata, B, M);
+				}
 			}
-			mpz_clear (mpz_tmp);
 
-			// Our goal is to apply the inverse of 3^(kf-c) ^ (2^excess_squarings) to B.  The result will be one for a PRP.
-			// If we invert first and then do the squarings, we run into an issue where the FFT bit pattern is not random and
-			// gwsquare_carefully would be required.  Thus, and for better performance, we do some of the excess_squarings
-			// in GMP before calculating the inverse.
-			for (gmp_squarings = 0; gmp_squarings < excess_squarings && mpz_sizeinbase (mpz_inverse, 2) <= 256; gmp_squarings++) {
-				mpz_mul (mpz_inverse, mpz_inverse, mpz_inverse);
-			}
-			mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
+			// Handle the version 2 proof files, no excess squarings and recovery of res64 is possible
+			else {
+				printf ("Type-4 res64: %s\n", type4_res64);
 
-			// Convert the inverse to a gwnum for the excess squarings
-			giant g = popg (&gwdata.gdata, (n >> 5) + 5);
-			if (g == NULL) goto oom;
-			mpztog (mpz_inverse, g);
-			gianttogw (&gwdata, g, M);
-			mpz_clear (mpz_inverse);
+				// Recover the type-1 (kf == 1) or type-5 (kf != 1) residue by multiplying B by the inverse of 3^(1-c)
+				// NOTE: Good optimizations are available for c == 1 and c > 1 cases.
+				if (c == -1 && prp_base < 65536) {	// mpz_powm is slow, bypass it for the common Mersenne case
+					mpz_init_set_ui (mpz_inverse, prp_base * prp_base);
+				} else {
+					mpz_init_set_si (mpz_tmp, 1 - c);
+					mpz_init_set_ui (mpz_inverse, prp_base);
+					mpz_powm (mpz_inverse, mpz_inverse, mpz_tmp, mpz_modulus);
+					mpz_clear (mpz_tmp);
+				}
+				mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
 
-			// Do the remaining excess squarings
-			gwstartnextfft (&gwdata, 1);
-			for (i = gmp_squarings; i < excess_squarings; i++) {
-				gwsquare (&gwdata, M);
-			}
-			gwstartnextfft (&gwdata, 0);
+				// Convert the inverse to a gwnum for the residue recovery
+				mpztog (mpz_inverse, g);
+				gianttogw (&gwdata, g, M);
+				mpz_clear (mpz_inverse);
 
-			// Mul B by the inverse^(2^excess_squarings).  This will be one if we have a PRP.
-			// If excess_squarings is small, M may be a non-random FFT bit pattern.  Multiply carefully in that case.
-			if (excess_squarings <= 4) {
+				// Mul B by the inverse.  Multiply carefully is required.
 				gwmul_carefully (&gwdata, B, M);
-			} else {
-				gwsafemul (&gwdata, B, M);
+
+				// Generate the 64-bit residue
+				retcode = gwtogiant (&gwdata, M, g);
+				if (retcode < 0) goto oom;				/* Should not happen */
+				giantToRes64 (g, type5_res64);
+				printf ("Type-5 res64: %s\n", type5_res64);
+
+				// Our end goal is to apply the inverse of 3^(kf-c) to B.  The result will be one for a PRP.
+				// If there are no known factors we've already accomplished this.  Otherwise, more work is required.
+				// Mul B by inverse of 3^(kf-c).
+				if (!mpz_eq_ui (mpz_known_factors, 1)) {
+					mpz_init (mpz_tmp);
+					mpz_sub_si (mpz_tmp, mpz_known_factors, c);
+					mpz_init_set_ui (mpz_inverse, prp_base);
+					mpz_powm (mpz_inverse, mpz_inverse, mpz_tmp, mpz_modulus);
+					mpz_clear (mpz_tmp);
+					mpz_invert (mpz_inverse, mpz_inverse, mpz_modulus);
+
+					// Convert the inverse to a gwnum
+					mpztog (mpz_inverse, g);
+					gianttogw (&gwdata, g, M);
+					mpz_clear (mpz_inverse);
+
+					// Mul B by the inverse.  This will be one if we have a PRP.
+					gwsafemul (&gwdata, B, M);
+				}
 			}
 
 			// Pavel Atnashev and Ravi Fernando discovered a root-of-unity attack where a user can modify the proof
 			// of a PRP by multiplying B (and the middle residue) by a root of (k*b^n+c)-1.  We can thwart this bizarre
 			// madman by exponentiating with all the small roots (in essense converting his root-of-unity back to one).
-
 			mpz_init_set_ui (mpz_roots, 2);				// Start with a root of 2 since (k*b^n+c)-1 is even
 
 			// Special code path for finding roots of Mersenne numbers
@@ -341,9 +418,12 @@ int main (int argc, char** argv)
 			if (hardened_M == NULL) goto oom;
 			gwcopy (&gwdata, M, hardened_M);
 			exponentiate_mpz (&gwdata, hardened_M, mpz_roots);
-			mpz_clear (mpz_roots);
 			printf ("Proof hardening product-of-roots %d bits\n", (int) mpz_sizeinbase (mpz_roots, 2));
 			printf ("Proof hardening cost %d squarings\n", (int) ceil ((gwdata.fft_count - start_fft_count) / 2.0));
+			mpz_clear (mpz_roots);
+
+			// We now need the divided modulus
+			mpz_divexact (mpz_modulus, mpz_modulus, mpz_known_factors);
 
 			// Convert the result back to GMP mpz_t.  If the result is one we have a PRP!
 			retcode = gwtogiant (&gwdata, hardened_M, g);
@@ -462,7 +542,7 @@ int main (int argc, char** argv)
 				gwsquare (&gwdata, A);
 				T = (T - 1) / 2;
 			}
-			readResidue (&gwdata, fd, M, NULL);
+			readResidue (&gwdata, fd, M, NULL, NULL);
 			if (i != power - 1) {	// Proof generator only used power-1 hashes
 				hash (&gwdata, prevh, M, &thish);
 				h = truncate_hash (thish, hashlen);
