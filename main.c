@@ -141,7 +141,7 @@ int main (int argc, char** argv)
 	gwnum	A, B, M, next_starting_A, saved_output_A, saved_output_B;
 	hash256_t hashA, hashB;
 	mpz_t	mpz_known_factors;
-	char	number[2048], newline[2], buf[1024], type4_res64[17], type5_res64[17];
+	char	number[2048], newline[2], buf[1024], type3_res64[17], type5_res64[17];
 	double k; unsigned long b; unsigned long n; signed long c;	// k*b^n+c inputs to gwsetup
 	int	square_y = TRUE;
 
@@ -254,8 +254,8 @@ int main (int argc, char** argv)
 	for (pm = 1; pm <= power_mult; pm++) {
 
 		// Read the final proof residue and if excess_squarings is zero and this is the last proof in the proof file,
-		// then the returned 64-bit residue is the type-4 residue.
-		readResidue (&gwdata, fd, B, NULL, type4_res64);
+		// then the returned 64-bit residue is the type-3 residue.
+		readResidue (&gwdata, fd, B, NULL, type3_res64);
 
 // In version 1 of proofs, we chose topK to be round_up_to_multiple_of(n,2^proof_power).
 // In version 2 of proofs, we Pavel showed us how to handle odd n values, so no rounding or excess squarings are needed.
@@ -348,7 +348,7 @@ int main (int argc, char** argv)
 
 			// Handle the version 2 proof files, no excess squarings and recovery of res64 is possible
 			else {
-				printf ("Type-4 res64: %s\n", type4_res64);
+				printf ("Type-3 res64: %s\n", type3_res64);
 
 				// Recover the type-1 (kf == 1) or type-5 (kf != 1) residue by multiplying B by the inverse of 3^(1-c)
 				// NOTE: Good optimizations are available for c == 1 and c > 1 cases.
