@@ -1,21 +1,14 @@
 /*----------------------------------------------------------------------
-| Copyright 2020 Mersenne Research, Inc.  All rights reserved
+| Copyright 2020-2021 Mersenne Research, Inc.  All rights reserved
 |
 | This program verifies a PRP proof.
 +---------------------------------------------------------------------*/
 
 static const char JUNK[]="Copyright 2020 Mersenne Research, Inc. All rights reserved";
 
-#include "fcntl.h"
-#include "io.h"
-#include "malloc.h"
-#include "math.h"
-#include "stdlib.h"
-#include "stdio.h"
-#include "time.h"
-#include "gmp.h"
+#define NO_HWLOC
 #include "common.h"
-#include "gwnum.h"
+#include "time.h"
 #include "exponentiate.c"
 #include "proof_hash.c"
 #include "roots.c"
