@@ -13,6 +13,37 @@ static const char JUNK[]="Copyright 2020 Mersenne Research, Inc. All rights rese
 #include "proof_hash.c"
 #include "roots.c"
 
+// Guess a partial proof's file size.  Proof files start as all zeros, so lop off trailing zeros in the proof file to get the file size.
+uint64_t guess_filesize (
+	FILE	*fd)
+{
+	uint64_t last_non_zero, file_offset, filesize;
+	char	buf[4096];
+
+	last_non_zero = 0;
+	file_offset = 0;
+	for ( ; ; ) {
+		size_t i, bytes_read;
+		bytes_read = fread (buf, 1, sizeof(buf), fd);
+		if (bytes_read == 0) break;
+		//scan for last zero
+		for (i = 1; i <= bytes_read; i++) {
+			if (buf[bytes_read-i]) {
+				last_non_zero = file_offset + bytes_read - i + 1;	// last_non_zero is one-based
+				break;
+			}
+		}
+		file_offset += bytes_read;
+	}
+
+	// If more than the last 10 bytes are zero, return last_non_zero
+	fseek (fd, 0, SEEK_END);
+	filesize = ftell (fd);
+	fseek (fd, 0, SEEK_SET);
+	if (last_non_zero < filesize - 10) return (last_non_zero);
+	else return (filesize);
+}
+
 // Read next residue from the proof file
 void readResidue (
 	gwhandle *gwdata,
@@ -137,15 +168,36 @@ int main (int argc, char** argv)
 	char	number[2048], newline[2], buf[1024], type3_res64[17], type5_res64[17];
 	double k; unsigned long b; unsigned long n; signed long c;	// k*b^n+c inputs to gwsetup
 	int	square_y = TRUE;
+	int	run_partial = FALSE;
+	uint64_t filesize;			// Partial proof file size
+	int	num_residues;			// Num residues in proof file.  Is power+1 for a complete proof file.
+	int	partial_power;			// Proof power we will use because of a partial proof file
+
+// Make sure we have an input argument
+
+	if (argc <= 1) goto noarg;
+
+// Get optional input argument:  -partial
+// This is used to process partial proof files
+
+	if (strcmp (argv[1], "-partial") == 0) {
+		run_partial = TRUE;
+		argv[1] = argv[2];
+	}
 
 // Open the PRP proof file and parse the header
 
-	if (argc <= 1) goto noarg;
 	fd = fopen (argv[1], "rb");
 	if (fd == NULL) {
 		printf ("Error opening proof file %s\n", argv[1]);
 		goto end;
 	}
+
+// Get the partial PRP proof file size
+
+	if (run_partial) filesize = guess_filesize (fd);
+
+// Parse the PRP proof file header
 
 	fscanf (fd, "PRP PROOF\n");
 	if (fscanf (fd, "VERSION=%d\n", &version) != 1 || (version != 1 && version != 2)) {
@@ -206,13 +258,35 @@ int main (int argc, char** argv)
 	if (retcode) goto init_failed;
 	gwsetnormroutine (&gwdata, 0, 1, 0);	// Error checking on
 
+// Check the actual file size against the expected file size
+// Get the PRP proof file size
+
+	if (run_partial) {
+		uint64_t residue_size;
+		residue_size = divide_rounding_up ((int) ceil(gwdata.bit_length), 8);
+		num_residues = (filesize - ftell (fd)) / residue_size;
+		// Turn off run_partial flag if we have a complete proof file
+		if (num_residues == power_mult * (power + 1)) run_partial = FALSE;
+	}
+
+// Output some info on the proof
+
 	sprintf (buf, "Proof power = %d, ", power);
 	if (power_mult > 1) sprintf (buf+strlen(buf), " power multiplier = %d, ", power_mult);
 	if (version == 1) sprintf (buf+strlen(buf), " TopK = %d, ", (int) topK);
 	sprintf (buf+strlen(buf), " hash length = %d", hashlen);
 	printf ("Verifying proof for %s.  %s\n", number, buf);
+	if (run_partial) {
+		partial_power = num_residues - (power_mult - 1) * (power + 1) - 1;
+		if (partial_power <= 0) {			// Need at least 2 residues in last power_mult proof
+			printf ("Partial proof file contains %d residues.  Too few, exiting.\n", num_residues);
+			goto end;
+		}
+		printf ("Partial proof file contains %d residues.\n", num_residues);
+		printf ("Attempting proof power = %d\n", partial_power);
+	}
 
-	gwfft_description(&gwdata, buf);
+	gwfft_description (&gwdata, buf);
 	printf("Using %s\n", buf);
 
 	// Calculate the excess squarings performed during the original PRP test
@@ -525,7 +599,7 @@ int main (int argc, char** argv)
 //
 // PRPer does the u calculations via recursive descent using residues at iteration 5 8 11 14 18 21 24
 
-		for (i = 0, prevh = &rooth, T = topK / power_mult; i < power; i++, prevh = &thish) {
+		for (i = 0, prevh = &rooth, T = topK / power_mult; i < (run_partial ? partial_power : power); i++, prevh = &thish) {
 			if ((T & 1) == 0)
 				T = T / 2;
 			else if (square_y) {
@@ -548,6 +622,12 @@ int main (int argc, char** argv)
 				gwmul (&gwdata, M, A);
 				gwfftmul (&gwdata, M, B);
 			}
+		}
+
+// Skip the residues we won't use because this is a partial power_mult proof
+
+		for ( ; i < power; i++) {
+			readResidue (&gwdata, fd, M, NULL, NULL);
 		}
 
 // If there are multiple proofs in the proof file, multiply all the output A and B values together
